@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Linux Total Commander
+GenericName=Gestor de archivos
+Comment=Gestor de archivos de doble panel estilo Total Commander
+Exec=linux-total-commander %F
+TryExec=linux-total-commander
+Icon=linux-total-commander
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;file manager;commander;dual pane;archivos;
+StartupNotify=true
+StartupWMClass=linux-total-commander
