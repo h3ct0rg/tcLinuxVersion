@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFontDatabase, QImageReader, QKeySequence, QPixmap, QShortcut
@@ -19,9 +20,29 @@ def is_image(path: str) -> bool:
         return False
 
 
+def not_regular_reason(path: str) -> str | None:
+    """Motivo por el que ``path`` no se puede ver (None si es un archivo regular).
+
+    FIFO/socket/dispositivo nunca se abren: leerlos bloquearía la UI.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as e:
+        return e.strerror or str(e)
+    if stat.S_ISREG(mode):
+        return None
+    if stat.S_ISDIR(mode):
+        return "Es una carpeta"
+    return "No es un archivo regular (FIFO, socket o dispositivo)"
+
+
 def read_text(path: str, limit: int = MAX_TEXT) -> tuple[str, bool, bool]:
     """(texto, truncado, binario)."""
-    with open(path, "rb") as f:
+    # O_NONBLOCK: abrir un FIFO no bloquea; fstat descarta lo que no sea regular
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with open(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"No es un archivo regular: {path}")
         data = f.read(limit + 1)
     truncated = len(data) > limit
     data = data[:limit]
@@ -46,7 +67,8 @@ class ViewerDialog(QDialog):
         lay = QVBoxLayout(self)
         info = QLabel()
         lay.addWidget(info)
-        if is_image(path):
+        reason = not_regular_reason(path)
+        if reason is None and is_image(path):
             self.kind = "image"
             pm = QPixmap(path)
             self.label = QLabel()
@@ -61,6 +83,8 @@ class ViewerDialog(QDialog):
         else:
             self.kind = "text"
             try:
+                if reason is not None:
+                    raise OSError(reason)
                 text, trunc, binary = read_text(path)
                 note = []
                 if trunc:

@@ -447,3 +447,173 @@ def test_hardlink_onto_itself_refused(tree):
     with pytest.raises(FileOpError):
         fo.copy_items(fo.resolve_targets([str(tree / "src" / "a.txt")], str(tree / "dst")),
                       OpControl(conflict=_yes))
+
+
+# ------------------------------------------------- regresiones R1–R6
+def _no_hang(fn, timeout=5):
+    """Ejecuta fn en un hilo; falla (sin colgar pytest) si se bloquea."""
+    box = {}
+
+    def run():
+        try:
+            box["ret"] = fn()
+        except BaseException as e:  # noqa: BLE001
+            box["exc"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    assert not t.is_alive(), "la operación se bloqueó"
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("ret")
+
+
+def test_extract_zip_existing_symlink_in_dest_blocked(tree):  # R1
+    outside = tree / "outside"
+    outside.mkdir()
+    ex = tree / "ex"
+    ex.mkdir()
+    (ex / "lnk").symlink_to(outside)
+    arc = tree / "evil.zip"
+    with zipfile.ZipFile(arc, "w") as zf:
+        zf.writestr("lnk/x.txt", "bad")
+        zf.writestr("ok.txt", "good")
+    ctl = OpControl()
+    fo.extract(str(arc), str(ex), ctl)
+    assert not (outside / "x.txt").exists()
+    assert (ex / "ok.txt").read_text() == "good"
+    assert len(ctl.errors) == 1
+
+
+def test_extract_zip_bad_member_cleans_tmp_and_continues(tree, monkeypatch):  # R3
+    arc = tree / "a.zip"
+    with zipfile.ZipFile(arc, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bad.txt", "x" * 5000)
+        zf.writestr("enc.txt", "y")
+        zf.writestr("good.txt", "good")
+    real_open = zipfile.ZipFile.open
+
+    def fake_open(self, info, *a, **k):
+        name = info.filename if isinstance(info, zipfile.ZipInfo) else info
+        if name == "bad.txt":
+            fi = real_open(self, info, *a, **k)
+            fi._expected_crc = 0xDEAD  # CRC erróneo -> BadZipFile al final de la lectura
+            return fi
+        if name == "enc.txt":
+            raise RuntimeError("File is encrypted, password required for extraction")
+        return real_open(self, info, *a, **k)
+    monkeypatch.setattr(zipfile.ZipFile, "open", fake_open)
+    ctl = OpControl()
+    fo.extract(str(arc), str(tree / "ex"), ctl)
+    assert sorted(p for p, _ in ctl.errors) == ["bad.txt", "enc.txt"]
+    assert sorted(os.listdir(tree / "ex")) == ["good.txt"]  # sin .tlc-part-* huérfanos
+
+
+def test_extract_tar_overwrite_failure_keeps_original(tree, monkeypatch):  # R4
+    import errno
+    arc = str(tree / "a.tar.gz")
+    fo.compress([str(tree / "src" / "a.txt")], arc, "tar.gz", OpControl())
+    w(tree / "ex" / "a.txt", "original")
+
+    def fail_extract(self, member, path="", **k):
+        (tree / "ex" / member.name).write_text("parc")  # escritura parcial
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(tarfile.TarFile, "extract", fail_extract)
+    ctl = OpControl(default_conflict=Conflict.OVERWRITE)
+    fo.extract(arc, str(tree / "ex"), ctl)
+    assert len(ctl.errors) == 1
+    assert (tree / "ex" / "a.txt").read_text() == "original"
+    assert os.listdir(tree / "ex") == ["a.txt"]
+
+
+def test_extract_tar_overwrite_ok(tree):  # R4: la ruta feliz sigue funcionando
+    arc = str(tree / "a.tar.gz")
+    fo.compress([str(tree / "src")], arc, "tar.gz", OpControl())
+    w(tree / "ex" / "src" / "a.txt", "old")
+    ctl = OpControl(default_conflict=Conflict.OVERWRITE)
+    fo.extract(arc, str(tree / "ex"), ctl)
+    assert ctl.errors == []
+    assert (tree / "ex" / "src" / "a.txt").read_text() == "aaa"
+    assert os.readlink(tree / "ex" / "src" / "link_to_a") == "a.txt"
+    assert not [n for n in os.listdir(tree / "ex" / "src") if "tlc-part" in n]
+
+
+def test_zip_non_utf8_name_skipped_and_symlinks_roundtrip(tree):  # R5
+    bad = os.fsencode(str(tree / "src")) + b"/bad\xff.txt"
+    with open(bad, "wb") as f:
+        f.write(b"z")
+    arc = str(tree / "a.zip")
+    ctl = OpControl()
+    fo.compress([str(tree / "src")], arc, "zip", ctl)
+    assert len(ctl.errors) == 1 and "bad" in ctl.errors[0][0]
+    out = tree / "out"
+    ctl = OpControl()
+    fo.extract(arc, str(out), ctl)
+    assert ctl.errors == []
+    assert (out / "src" / "sub" / "b.txt").read_text() == "bbbb"
+    assert (out / "src" / "link_to_a").is_symlink() and os.readlink(out / "src" / "link_to_a") == "a.txt"
+    assert (out / "src" / "link_to_sub").is_symlink() and os.readlink(out / "src" / "link_to_sub") == "sub"
+
+
+def test_extract_zip_symlink_escaping_refused(tree):  # R5 + R1
+    arc = tree / "evil.zip"
+    with zipfile.ZipFile(arc, "w") as zf:
+        zi = zipfile.ZipInfo("lnk")
+        zi.external_attr = (0o120000 | 0o777) << 16
+        zf.writestr(zi, "../outside")
+        zf.writestr("lnk/x.txt", "bad")
+    ctl = OpControl()
+    fo.extract(str(arc), str(tree / "ex"), ctl)
+    assert not (tree / "ex" / "lnk").is_symlink()
+    assert not (tree / "outside").exists()
+    assert len(ctl.errors) >= 1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_move_fifo_cross_device_does_not_block(tree, monkeypatch, existing):  # R6
+    import errno
+    fifo = tree / "src" / "pipe"
+    os.mkfifo(fifo)
+    if existing:
+        os.mkfifo(tree / "dst" / "pipe")
+
+    def exdev(a, b):
+        raise OSError(errno.EXDEV, "cross-device")
+    monkeypatch.setattr(fo.os, "rename", exdev)
+    monkeypatch.setattr(fo.os, "replace", exdev)
+    ctl = OpControl(default_conflict=Conflict.OVERWRITE)
+    _no_hang(lambda: fo.move_items([(str(fifo), str(tree / "dst" / "pipe"))], ctl))
+    assert len(ctl.errors) == 1 and "especial" in ctl.errors[0][1]
+    assert fifo.exists()  # el origen no se borra
+
+
+def _chain_zip(path):
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, link in (("x", "y/.."), ("y", ".")):
+            zi = zipfile.ZipInfo(name)
+            zi.external_attr = (0o120000 | 0o777) << 16
+            zf.writestr(zi, link)
+        zf.writestr("ok.txt", "good")
+
+
+def _chain_tar(path):
+    with tarfile.open(path, "w:gz") as tf:
+        for name, link in (("x", "y/.."), ("y", ".")):
+            ti = tarfile.TarInfo(name)
+            ti.type, ti.linkname = tarfile.SYMTYPE, link
+            tf.addfile(ti)
+
+
+@pytest.mark.parametrize("make,ext", [(_chain_zip, "zip"), (_chain_tar, "tar.gz")])
+def test_extract_chained_symlinks_escaping_removed(tree, make, ext):  # ciclo 1 (R-1 #3)
+    arc = tree / f"chain.{ext}"
+    make(arc)
+    ex = tree / "ex"
+    ctl = OpControl()
+    fo.extract(str(arc), str(ex), ctl)
+    for n in ("x", "y"):
+        p = ex / n
+        assert not p.is_symlink() or fo.is_inside(str(p), str(ex))
+    if ext == "zip":  # tarfile (filtro data) ya normaliza y/.. -> "." y no escapa
+        assert not (ex / "x").is_symlink()  # x resolvía al padre de ex
+        assert any(name == "x" for name, _ in ctl.errors)

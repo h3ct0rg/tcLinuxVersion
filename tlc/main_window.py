@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import os
 from functools import partial
-from urllib.parse import quote
 
-from PyQt6.QtCore import QByteArray, QMimeData, QSettings, Qt, QUrl
+from PyQt6.QtCore import QByteArray, QSettings, Qt
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -13,11 +12,9 @@ from PyQt6.QtWidgets import (
 )
 
 from tlc import APP_NAME, __version__, dialogs, fileops, terminal, utils
-from tlc.panel import Panel
+from tlc.panel import GNOME_MIME, Panel, local_paths, uri_mime
 from tlc.viewer import ViewerDialog
 from tlc.workers import OperationRunner
-
-GNOME_MIME = "x-special/gnome-copied-files"
 
 
 class MainWindow(QMainWindow):
@@ -48,6 +45,9 @@ class MainWindow(QMainWindow):
             p.contextMenuRequested.connect(partial(self._context_menu, p))
             p.openFileRequested.connect(self.open_path)
             p.errorOccurred.connect(self.error)
+            p.messageRequested.connect(lambda m: self.statusBar().showMessage(m, 5000))
+            # en cola: el diálogo de confirmación no se abre dentro del bucle del arrastre
+            p.dropRequested.connect(self.drop_transfer, Qt.ConnectionType.QueuedConnection)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.left)
@@ -328,6 +328,18 @@ class MainWindow(QMainWindow):
         fn = fileops.move_items if move else fileops.copy_items
         return self.run_op(verb, lambda ctl: fn(pairs, ctl), on_success=on_success)
 
+    def drop_transfer(self, paths: list[str], target_dir: str, move: bool):
+        """Soltar (desde un panel o desde otra aplicación): misma confirmación y flujo que F5/F6."""
+        paths = [p for p in paths if os.path.lexists(p)]
+        if not paths:
+            return None
+        verb = "Mover" if move else "Copiar"
+        what = f"«{os.path.basename(paths[0])}»" if len(paths) == 1 else f"{len(paths)} elementos"
+        target = dialogs.TargetDialog.get(self, verb, f"{verb} {what} a:", target_dir.rstrip("/") + "/")
+        if target is None:
+            return None
+        return self.start_transfer(paths, target, move, base_dir=target_dir)
+
     def copy_selected(self):
         self._transfer(False)
 
@@ -424,12 +436,7 @@ class MainWindow(QMainWindow):
         paths = self.active.selected_paths()
         if not paths:
             return
-        md = QMimeData()
-        md.setUrls([QUrl.fromLocalFile(p) for p in paths])
-        gnome = ("cut" if cut else "copy") + "".join("\nfile://" + quote(p) for p in paths)
-        md.setData(GNOME_MIME, gnome.encode())
-        md.setText("\n".join(paths))
-        QApplication.clipboard().setMimeData(md)
+        QApplication.clipboard().setMimeData(uri_mime(paths, cut))
         self.statusBar().showMessage(f"{len(paths)} elemento(s) {'cortados' if cut else 'copiados'}", 3000)
 
     @staticmethod
@@ -437,7 +444,7 @@ class MainWindow(QMainWindow):
         md = QApplication.clipboard().mimeData()
         if md is None:
             return [], False
-        paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+        paths = local_paths(md)[0]
         cut = False
         if md.hasFormat(GNOME_MIME):
             first = bytes(md.data(GNOME_MIME)).decode(errors="replace").split("\n", 1)[0].strip()

@@ -13,16 +13,34 @@ python3 -c 'import PyQt6.QtWidgets' 2>/dev/null || {
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
-cat > "$LAUNCHER" <<LAUNCH
-#!/usr/bin/env bash
-export PYTHONPATH="$SRC\${PYTHONPATH:+:\$PYTHONPATH}"
-exec python3 -m tlc "\$@"
-LAUNCH
+# Rutas escapadas: %q para bash; comillas + escapes de la spec Desktop Entry para Exec=.
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'export PYTHONPATH=%q"${PYTHONPATH:+:$PYTHONPATH}"\n' "$SRC"
+  printf 'exec python3 -m tlc "$@"\n'
+} > "$LAUNCHER"
 chmod 755 "$LAUNCHER"
 
 install -m 644 "$SRC/data/linux-total-commander.svg" "$ICON_DIR/linux-total-commander.svg"
-sed -e "s|^Exec=.*|Exec=$LAUNCHER %F|" -e "s|^TryExec=.*|TryExec=$LAUNCHER|" \
-  "$SRC/linux-total-commander.desktop" > "$APP_DIR/linux-total-commander.desktop"
+desktop_string() {  # escapes de valor "string": \\ \n
+  local v=${1//\\/\\\\}
+  printf '%s' "${v//$'\n'/\\n}"
+}
+desktop_exec_arg() {  # argumento entre comillas: escapa " ` $ \ ; luego string y %
+  local v=$1
+  v=${v//\\/\\\\}; v=${v//\"/\\\"}; v=${v//\`/\\\`}; v=${v//\$/\\\$}
+  v=$(desktop_string "\"$v\"")
+  printf '%s' "${v//%/%%}"
+}
+EXEC_LINE="Exec=$(desktop_exec_arg "$LAUNCHER") %F"
+TRYEXEC_LINE="TryExec=$(desktop_string "$LAUNCHER")"
+while IFS= read -r line || [[ -n $line ]]; do
+  case $line in
+    Exec=*) printf '%s\n' "$EXEC_LINE" ;;
+    TryExec=*) printf '%s\n' "$TRYEXEC_LINE" ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+done < "$SRC/linux-total-commander.desktop" > "$APP_DIR/linux-total-commander.desktop"
 chmod 644 "$APP_DIR/linux-total-commander.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$APP_DIR" 2>/dev/null || true

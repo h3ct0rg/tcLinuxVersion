@@ -22,6 +22,7 @@ import tarfile
 import threading
 import time
 import zipfile
+import zlib
 from enum import Enum
 
 CHUNK = 1024 * 1024
@@ -417,10 +418,14 @@ def _move(src: str, dst: str, ctl: OpControl) -> bool:
     except OSError as e:
         if e.errno != errno.EXDEV:
             raise
-    if os.path.islink(src):
+    mode = os.lstat(src).st_mode
+    if stat.S_ISLNK(mode):
         _copy_link(src, dst)
-    else:
+    elif stat.S_ISREG(mode):
         _copy_file(src, dst, ctl)
+    else:  # FIFO/socket/dispositivo: abrirlo bloquearía el hilo
+        ctl.error(src, "Tipo de archivo especial no soportado")
+        return False
     os.unlink(src)
     return True
 
@@ -643,8 +648,8 @@ def _make_zip(paths, tmp, archive, ctl):
                     elif stat.S_ISREG(st.st_mode):
                         zf.write(p, arc)
                         ctl.add_progress(st.st_size, p)
-                except OSError as e:
-                    ctl.error(p, e)
+                except (OSError, UnicodeEncodeError) as e:  # nombre no UTF-8: se omite
+                    ctl.error(p, e if isinstance(e, OSError) else "Nombre no codificable en UTF-8")
 
 
 def _make_tar(paths, tmp, archive, ctl):
@@ -678,6 +683,43 @@ def _safe_member_path(dest: str, name: str) -> str:
     return target
 
 
+def _check_real_parent(dest: str, target: str) -> None:
+    """Evita escribir fuera de ``dest`` a través de symlinks ya existentes."""
+    if not is_inside(os.path.dirname(target), dest):
+        raise FileOpError(f"Ruta insegura (enlace simbólico) en el archivo: {target}")
+
+
+def _zip_is_symlink(info: zipfile.ZipInfo) -> bool:
+    return stat.S_ISLNK(info.external_attr >> 16)
+
+
+def _discard(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _revalidate_links(links: list[tuple[str, str]], dest: str, ctl: OpControl) -> None:
+    """Elimina los symlinks extraídos que, ya completos, resuelven fuera de ``dest``.
+
+    Cada enlace se valida al crearlo, pero una cadena (x→y/.., luego y→.) puede
+    escapar al final; por eso se revalida todo con realpath tras la extracción.
+    """
+    for name, path in links:
+        try:
+            if os.path.islink(path) and not is_inside(path, dest):
+                link = os.readlink(path)
+                os.unlink(path)
+                ctl.error(name, f"Enlace fuera del destino eliminado: {link}")
+        except OSError as e:
+            ctl.error(name, e)
+
+
+ZIP_MEMBER_ERRORS = (OSError, FileOpError, zipfile.BadZipFile, zlib.error, RuntimeError,
+                     NotImplementedError, EOFError)
+
+
 def extract(archive: str, dest: str, ctl: OpControl) -> OpControl:
     dest = os.path.abspath(dest)
     os.makedirs(dest, exist_ok=True)
@@ -695,10 +737,12 @@ def _extract_zip(archive, dest, ctl):
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
         ctl.total = sum(i.file_size for i in infos)
+        links: list[tuple[str, str]] = []
         for info in infos:
             ctl.check()
             try:
                 target = _safe_member_path(dest, info.filename)
+                _check_real_parent(dest, target)
                 if info.is_dir():
                     os.makedirs(target, exist_ok=True)
                     continue
@@ -710,38 +754,65 @@ def _extract_zip(archive, dest, ctl):
                         continue
                 _ensure_parent(target)
                 tmp = _tmp_name(target)
-                with zf.open(info) as fi, open(tmp, "xb") as fo:
-                    shutil.copyfileobj(fi, fo, CHUNK)
-                os.replace(tmp, target)
+                try:
+                    if _zip_is_symlink(info):
+                        link = zf.read(info).decode("utf-8", "surrogateescape")
+                        if os.path.isabs(link) or not is_inside(
+                                os.path.join(os.path.dirname(target), link), dest):
+                            raise FileOpError(f"Enlace fuera del destino: {link}")
+                        os.symlink(link, tmp)
+                        links.append((info.filename, target))
+                    else:
+                        with zf.open(info) as fi, open(tmp, "xb") as fo:
+                            shutil.copyfileobj(fi, fo, CHUNK)
+                    os.replace(tmp, target)
+                finally:
+                    _discard(tmp)
                 ctl.add_progress(info.file_size, info.filename)
             except OpCancelled:
                 raise
-            except (OSError, FileOpError, zipfile.BadZipFile) as e:
+            except ZIP_MEMBER_ERRORS as e:
                 ctl.error(info.filename, e)
+    _revalidate_links(links, dest, ctl)
 
 
 def _extract_tar(archive, dest, ctl):
     with tarfile.open(archive) as tf:
         members = tf.getmembers()
         ctl.total = sum(m.size for m in members if m.isfile())
+        links: list[tuple[str, str]] = []
         for m in members:
             ctl.check()
             try:
                 tarfile.data_filter(m, dest)  # lanza si es inseguro
                 target = _safe_member_path(dest, m.name)
+                _check_real_parent(dest, target)
                 if not m.isdir() and os.path.lexists(target):
                     if _is_real_dir(target):
                         ctl.error(target, "Existe una carpeta con ese nombre")
                         continue
                     if not ctl.resolve_conflict(m.name, target):
                         continue
-                    os.unlink(target)  # no escribir a través de un symlink existente
-                tf.extract(m, dest, filter="data")
+                if m.isdir():
+                    tf.extract(m, dest, filter="data")
+                else:
+                    # a un temporal + os.replace: si falla, el original queda intacto
+                    # y nunca se escribe a través de un symlink existente
+                    tmp = _tmp_name(target)
+                    try:
+                        tf.extract(m.replace(name=os.path.relpath(tmp, dest), deep=False),
+                                   dest, filter="data")
+                        os.replace(tmp, target)
+                    finally:
+                        _discard(tmp)
+                    if m.issym():
+                        links.append((m.name, target))
                 ctl.add_progress(m.size if m.isfile() else 0, m.name)
             except OpCancelled:
                 raise
             except (OSError, FileOpError, tarfile.TarError) as e:
                 ctl.error(m.name, e)
+    _revalidate_links(links, dest, ctl)
 
 
 # ----------------------------------------------------------- utilidades

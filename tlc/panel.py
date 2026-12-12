@@ -7,23 +7,57 @@ import stat
 import threading
 import time
 from dataclasses import dataclass
+from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 from PyQt6.QtCore import (
-    QAbstractTableModel, QEvent, QObject, QFileSystemWatcher, QModelIndex, QPoint, QSize, Qt, QTimer,
-    pyqtSignal,
+    QAbstractTableModel, QEvent, QMimeData, QObject, QFileSystemWatcher, QModelIndex, QPoint, QSize, Qt,
+    QTimer, QUrl, pyqtSignal,
 )
-from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QKeyEvent
+from PyQt6.QtGui import QAction, QBrush, QColor, QDrag, QFont, QGuiApplication, QKeyEvent
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QStyle,
+    QAbstractItemView, QApplication, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QStyle,
     QToolButton, QTreeView, QVBoxLayout, QWidget,
 )
 
 from tlc import drives as drv
-from tlc.fileops import tree_size
+from tlc.fileops import is_inside, tree_size
 from tlc.utils import exact_size, human_size
 
 COLUMNS = ["Nombre", "Ext", "Tamaño", "Fecha", "Atrib"]
 COL_NAME, COL_EXT, COL_SIZE, COL_DATE, COL_ATTR = range(5)
+GNOME_MIME = "x-special/gnome-copied-files"
+
+
+def file_uri(path: str) -> str:
+    """URI file:// con los bytes reales del nombre (válido también para nombres no UTF-8)."""
+    return "file://" + quote(os.fsencode(path))
+
+
+def uri_mime(paths: list[str], cut: bool = False) -> QMimeData:
+    """QMimeData con text/uri-list + x-special/gnome-copied-files + texto (portapapeles y arrastre)."""
+    md = QMimeData()
+    md.setUrls([QUrl.fromEncoded(file_uri(p).encode("ascii")) for p in paths])
+    gnome = ("cut" if cut else "copy") + "".join("\n" + file_uri(p) for p in paths)
+    md.setData(GNOME_MIME, gnome.encode())
+    md.setText("\n".join(paths).encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
+    return md
+
+
+def local_paths(md: QMimeData | None) -> tuple[list[str], int]:
+    """(rutas locales, nº de URLs no locales) de un QMimeData con text/uri-list."""
+    if md is None or not md.hasUrls():
+        return [], 0
+    paths, ignored = [], 0
+    for u in md.urls():
+        p = ""
+        if u.isLocalFile():
+            parts = urlsplit(bytes(u.toEncoded()).decode("ascii", "replace"))
+            p = os.fsdecode(unquote_to_bytes(parts.path)) if parts.path else ""
+        if p:
+            paths.append(os.path.normpath(p))
+        else:
+            ignored += 1
+    return paths, ignored
 
 
 @dataclass
@@ -86,6 +120,15 @@ class FileModel(QAbstractTableModel):
         self._icons = None
         # tamaños de carpeta calculados (Espacio / Alt+Shift+Enter): nombre -> bytes, None = calculando
         self.dir_sizes: dict[str, int | None] = {}
+        self.drop_row = -1  # carpeta resaltada como destino de arrastre
+
+    def set_drop_row(self, row: int):
+        if row == self.drop_row:
+            return
+        old, self.drop_row = self.drop_row, row
+        for r in (old, row):
+            if 0 <= r < len(self.entries):
+                self.dataChanged.emit(self.index(r, 0), self.index(r, len(COLUMNS) - 1))
 
     def size_of(self, e: Entry) -> int:
         """Tamaño conocido (archivo o carpeta calculada); -1 si desconocido."""
@@ -116,7 +159,6 @@ class FileModel(QAbstractTableModel):
 
     def _icon(self, e: Entry):
         if self._icons is None:
-            from PyQt6.QtWidgets import QApplication
             s = QApplication.style()
             self._icons = {
                 "dir": s.standardIcon(QStyle.StandardPixmap.SP_DirIcon),
@@ -163,6 +205,10 @@ class FileModel(QAbstractTableModel):
                 return QBrush(QColor("#a05000"))
             if e.hidden:
                 return QBrush(QColor("#808080"))
+        elif role == Qt.ItemDataRole.BackgroundRole and index.row() == self.drop_row:
+            c = QApplication.palette().highlight().color()
+            c.setAlpha(110)
+            return QBrush(c)
         elif role == Qt.ItemDataRole.FontRole:
             if e.name in self.marked or (e.is_dir and not e.is_parent):
                 f = QFont()
@@ -253,6 +299,16 @@ class FileView(QTreeView):
         self.setSortingEnabled(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.setIconSize(QSize(16, 16))
+        # arrastrar y soltar: el arrastre se inicia a mano (mouseMoveEvent) para no interferir
+        # con Ctrl+clic ni con la selección; el Panel aporta los datos y decide el destino.
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self._press_pos: QPoint | None = None
+        self._press_row = -1
+        self.drag_mime = None   # callable(fila) -> QMimeData | None
+        self.drop_plan = None   # callable(mime, pos, mods) -> (paths, destino, mover) | None
+        self.drop_handler = None  # callable(mime, pos, mods) -> Qt.DropAction | None
 
     def event(self, ev):
         if ev.type() == QEvent.Type.KeyPress and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
@@ -305,7 +361,79 @@ class FileView(QTreeView):
                 self.setCurrentIndex(idx)
                 self.markToggled.emit()
                 return
+        self._press_pos, self._press_row = None, -1
+        if ev.button() == Qt.MouseButton.LeftButton and not ev.modifiers():
+            idx = self.indexAt(ev.position().toPoint())
+            if idx.isValid():
+                self._press_pos, self._press_row = ev.position().toPoint(), idx.row()
         super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._press_pos is not None and ev.buttons() & Qt.MouseButton.LeftButton:
+            if (ev.position().toPoint() - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                row, self._press_pos = self._press_row, None
+                self.start_file_drag(row)
+            return  # mientras el botón está pulsado sobre un elemento no se arrastra la selección
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._press_pos, self._press_row = None, -1
+        super().mouseReleaseEvent(ev)
+
+    def start_file_drag(self, row: int):
+        md = self.drag_mime(row) if self.drag_mime else None
+        if md is None:
+            return Qt.DropAction.IgnoreAction
+        drag = QDrag(self)
+        drag.setMimeData(md)
+        icon = self.model().index(row, COL_NAME).data(Qt.ItemDataRole.DecorationRole)
+        if icon is not None:
+            drag.setPixmap(icon.pixmap(32, 32))
+        return drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, Qt.DropAction.CopyAction)
+
+    # ---- soltar
+    @staticmethod
+    def _mods(ev):
+        # en Wayland los modificadores del evento pueden no llegar en arrastres externos
+        return ev.modifiers() | QGuiApplication.queryKeyboardModifiers()
+
+    def _plan(self, ev):
+        if not self.drop_plan:
+            return None
+        return self.drop_plan(ev.mimeData(), ev.position().toPoint(), self._mods(ev))
+
+    def dragEnterEvent(self, ev):
+        if local_paths(ev.mimeData())[0]:
+            ev.acceptProposedAction()
+        else:
+            ev.ignore()
+
+    def dragMoveEvent(self, ev):
+        plan = self._plan(ev)
+        model: FileModel = self.model()
+        idx = self.indexAt(ev.position().toPoint())
+        on_dir = idx.isValid() and model.entries[idx.row()].is_dir
+        model.set_drop_row(idx.row() if plan and on_dir else -1)
+        if plan:
+            ev.setDropAction(Qt.DropAction.MoveAction if plan[2] else Qt.DropAction.CopyAction)
+            ev.accept()
+        else:
+            ev.ignore()
+
+    def dragLeaveEvent(self, ev):
+        self.model().set_drop_row(-1)
+        ev.accept()
+
+    def dropEvent(self, ev):
+        self.model().set_drop_row(-1)
+        action = None
+        if self.drop_handler:
+            action = self.drop_handler(ev.mimeData(), ev.position().toPoint(), self._mods(ev))
+        if action:
+            ev.setDropAction(action)
+            ev.accept()
+        else:
+            ev.ignore()
 
 
 class DriveCombo(QComboBox):
@@ -342,6 +470,8 @@ class Panel(QWidget):
     openFileRequested = pyqtSignal(str)
     errorOccurred = pyqtSignal(str)
     patternRequested = pyqtSignal(bool)       # True=marcar, False=desmarcar
+    dropRequested = pyqtSignal(list, str, bool)  # rutas, carpeta destino, mover
+    messageRequested = pyqtSignal(str)        # aviso no modal (barra de estado)
 
     def __init__(self, path: str | None = None, show_hidden: bool = False, parent=None):
         super().__init__(parent)
@@ -410,6 +540,9 @@ class Panel(QWidget):
         self.view.focused.connect(lambda: self.activated.emit(self))
         self.view.customContextMenuRequested.connect(self._context_menu)
         self.view.selectionModel().currentChanged.connect(lambda *_: self.update_status())
+        self.view.drag_mime = self.drag_mime
+        self.view.drop_plan = self.drop_plan
+        self.view.drop_handler = self.handle_drop
 
         self.status = QLabel()
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -638,6 +771,64 @@ class Panel(QWidget):
 
     def select_name(self, name: str):
         self._set_cursor(name)
+
+    # ------------------------------------------------------------ arrastrar y soltar
+    def drag_paths(self, row: int) -> list[str]:
+        """Rutas a arrastrar al empezar sobre ``row``: las marcadas o, si no hay, ese elemento."""
+        if not 0 <= row < len(self.model.entries) or self.model.entries[row].is_parent:
+            return []
+        marked = self.marked_entries()
+        return [e.path for e in marked] if marked else [self.model.entries[row].path]
+
+    def drag_mime(self, row: int) -> QMimeData | None:
+        paths = self.drag_paths(row)
+        return uri_mime(paths) if paths else None
+
+    def drop_target(self, pos: QPoint) -> str:
+        """Carpeta bajo el cursor (incluido '..') o, en zona vacía / sobre archivo, la del panel."""
+        idx = self.view.indexAt(pos)
+        if idx.isValid() and 0 <= idx.row() < len(self.model.entries):
+            e = self.model.entries[idx.row()]
+            if e.is_dir:
+                return e.path
+        return self.path
+
+    @staticmethod
+    def drop_is_move(modifiers) -> bool:
+        """Copiar siempre por defecto (también desde otras aplicaciones, aunque propongan mover);
+        solo Shift mueve; Ctrl copia aunque haya Shift."""
+        if modifiers & Qt.KeyboardModifier.ControlModifier:
+            return False
+        return bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+
+    def drop_plan(self, mime, pos, modifiers):
+        """(rutas, destino, mover) o None si soltar ahí no haría nada."""
+        paths = local_paths(mime)[0]
+        if not paths:
+            return None
+        target = os.path.normpath(self.drop_target(pos))
+        if all(os.path.dirname(p) == target for p in paths):
+            return None  # mismo directorio de origen: no-op
+        if any(os.path.isdir(p) and not os.path.islink(p) and is_inside(target, p) for p in paths):
+            return None  # carpeta sobre sí misma o su interior: sin resaltado ni diálogo
+        return paths, target, self.drop_is_move(modifiers)
+
+    def handle_drop(self, mime, pos, modifiers):
+        """Procesa un soltar: emite dropRequested y devuelve la acción, o None si se ignora."""
+        paths, ignored = local_paths(mime)
+        if ignored:
+            self.messageRequested.emit(f"Se ignoraron {ignored} elemento(s) no locales (solo se admiten archivos).")
+        plan = self.drop_plan(mime, pos, modifiers)
+        if plan is None:
+            if paths:
+                target = os.path.normpath(self.drop_target(pos))
+                same = all(os.path.dirname(p) == target for p in paths)
+                self.messageRequested.emit("Los elementos ya están en esta carpeta." if same else
+                                           "No se puede soltar una carpeta dentro de sí misma.")
+            return None
+        paths, target, move = plan
+        self.dropRequested.emit(paths, target, move)
+        return Qt.DropAction.MoveAction if move else Qt.DropAction.CopyAction
 
     # ------------------------------------------------------------ tamaño de carpetas
     def _on_size_requested(self, row: int):

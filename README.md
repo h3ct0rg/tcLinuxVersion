@@ -50,6 +50,12 @@ El lanzador ejecuta el código desde esta carpeta, así que no la muevas despué
   siempre primero y `..` arriba). Clic derecho en la cabecera muestra/oculta columnas.
 - Copiar (F5) y Mover (F6) van del panel activo al otro; el destino se puede editar en el
   diálogo (si escribes un nombre nuevo con un solo elemento, se copia/renombra con ese nombre).
+- Arrastrar y soltar: arrastra los elementos marcados (o el del cursor; nunca `..`) a otro
+  panel, a una carpeta de la lista (se resalta como destino) o a Nautilus/escritorio; también
+  se pueden soltar archivos desde Nautilus. Siempre copia por defecto (también desde
+  Nautilus); para mover, mantén Shift pulsado al soltar o usa F6. Ctrl = copiar.
+  Se confirma igual que F5/F6. Soltar en la misma carpeta, o una carpeta sobre sí misma o su
+  interior, no hace nada; las URLs no locales se ignoran con aviso en la barra de estado.
 - Borrar (F8/Supr) manda a la papelera por defecto. Shift+F8 / Shift+Supr borra
   permanentemente tras una confirmación explícita.
 - Si un destino existe se pregunta: Sí / No / Todos / Ninguno / Cancelar.
