@@ -65,6 +65,24 @@ El lanzador ejecuta el código desde esta carpeta, así que no la muevas despué
   Borrar, Copiar ruta, Comprimir (zip/tar.gz), Extraer, Propiedades, Abrir terminal aquí.
   Sobre zona vacía: Nueva carpeta, Nuevo archivo, Pegar, Abrir terminal aquí, Refrescar,
   Mostrar ocultos.
+- Línea de comandos (encima de la botonera, como en Total Commander): muestra la carpeta del
+  panel activo y ejecuta allí lo que escribas. Enter ejecuta (el texto se limpia y el foco
+  vuelve al panel); Esc limpia y vuelve al panel; ↑/↓ recorre el historial (50 comandos,
+  se guarda entre sesiones). Comandos internos (sin distinguir mayúsculas):
+  `terminal`/`cmd`/`term`/`consola` abre el terminal; `vscode`/`code [args]` abre VS Code
+  (sin argumentos, en la carpeta activa); `cd <ruta>` navega el panel activo (admite `~`,
+  rutas relativas, `..`; `cd` solo = carpeta personal). Cualquier otro texto lanza el programa
+  desacoplado sin shell; si contiene `| ; & < > $ * ? ~` o comillas invertidas se ejecuta con
+  `/bin/sh -c`. Los errores (programa no encontrado, comillas sin cerrar, carpeta
+  inexistente) se muestran en un aviso y el texto se conserva para corregirlo. Con el foco en
+  la línea no se disparan los atajos que borran o cambian marcas (F8/Supr, Shift+F8, `+ - *`,
+  Ctrl+=, Ctrl+A, Ctrl+Shift+A); F3–F7 siguen activos sobre el panel activo.
+  Como en Total Commander, al teclear texto con el foco en un panel (sin Ctrl/Alt) el texto va
+  directamente a la línea de comandos y el foco pasa a ella; Espacio, Insert y `+ - *`
+  (también los del teclado numérico) conservan su función en el panel. Esto sustituye a la
+  búsqueda por teclado del panel (saltar a un archivo tecleando su nombre), que ya no existe.
+  Si la línea tiene texto, Enter en el panel la ejecuta (en lugar de abrir el elemento) y Esc
+  la limpia.
 - Los paneles se refrescan solos al cambiar el disco. Se recuerdan las rutas de ambos paneles,
   tamaño de ventana, columnas, orden y "mostrar ocultos" (`~/.config/LinuxTotalCommander/tlc.conf`).
 
@@ -73,7 +91,9 @@ El lanzador ejecuta el código desde esta carpeta, así que no la muevas despué
 | Tecla | Acción |
 |---|---|
 | Tab | Cambiar de panel activo |
-| Enter / doble clic | Abrir carpeta o archivo (xdg-open) |
+| Enter / doble clic | Abrir carpeta o archivo (xdg-open); con texto en la línea de comandos, la ejecuta |
+| Letras, cifras y símbolos | Se escriben en la línea de comandos (salvo Espacio y `+ - *`) |
+| Esc | Con texto en la línea de comandos, la limpia |
 | Backspace | Subir un nivel |
 | Alt+← / Alt+→ | Historial atrás / adelante |
 | Insert / Espacio | Marcar/desmarcar y bajar (Espacio sobre carpeta calcula su tamaño en segundo plano) |
@@ -94,6 +114,8 @@ El lanzador ejecuta el código desde esta carpeta, así que no la muevas despué
 | Alt+F5 / Alt+F9 | Comprimir / extraer |
 | Alt+Enter | Propiedades |
 | F9 | Abrir terminal aquí |
+| Ctrl+E | Ir a la línea de comandos (Esc vuelve al panel, ↑/↓ historial) |
+| Ctrl+Enter | Insertar el nombre del elemento actual en la línea de comandos |
 | Ctrl+R / Ctrl+H | Refrescar / mostrar ocultos |
 | Ctrl+U / Alt+= | Intercambiar paneles / misma carpeta en el otro panel |
 | Ctrl+L | Editar ruta |
@@ -107,6 +129,7 @@ El lanzador ejecuta el código desde esta carpeta, así que no la muevas despué
 - `tlc/workers.py` — hilo de trabajo + diálogo de progreso cancelable.
 - `tlc/panel.py`, `tlc/main_window.py`, `tlc/dialogs.py`, `tlc/viewer.py` — interfaz.
 - `tlc/drives.py`, `tlc/terminal.py`, `tlc/utils.py` — unidades, terminal, lanzadores.
+- `tlc/cmdline.py` — parseo, despacho e historial de la línea de comandos (sin UI).
 
 ## Pruebas
 

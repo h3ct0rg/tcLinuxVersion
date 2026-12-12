@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 
 KNOWN = ["gnome-terminal", "konsole", "xfce4-terminal", "tilix", "kgx", "ptyxis", "alacritty", "kitty", "xterm"]
 
@@ -37,7 +38,13 @@ def terminal_command(prog: str, cwd: str, cmd: list[str] | None = None) -> list[
     if fl == "gnome-terminal":
         argv = [prog, f"--working-directory={cwd}"]
         return argv + (["--", *cmd] if cmd else [])
-    if fl in ("kgx", "ptyxis"):
+    if fl == "ptyxis":
+        # -d/--working-directory solo se aplica con --tab, --new-window o -x; sin ellos ptyxis
+        # se limita a traer al frente la ventana ya abierta (con su propio cwd).
+        if cmd:
+            return [prog, f"--working-directory={cwd}", "-x", shlex.join(cmd)]
+        return [prog, "--new-window", f"--working-directory={cwd}"]
+    if fl == "kgx":
         argv = [prog, f"--working-directory={cwd}"]
         return argv + (["--", *cmd] if cmd else [])
     if fl == "konsole":
@@ -53,11 +60,17 @@ def terminal_command(prog: str, cwd: str, cmd: list[str] | None = None) -> list[
     return [prog] + (["-e", *cmd] if cmd else [])
 
 
+def reap(proc) -> None:
+    """Recoge al hijo en un hilo daemon para que no quede zombi."""
+    threading.Thread(target=proc.wait, daemon=True).start()
+
+
 def open_terminal(cwd: str, cmd: list[str] | None = None) -> None:
     prog = find_terminal()
     if not prog:
         raise OSError("No se encontró un emulador de terminal")
-    subprocess.Popen(
+    proc = subprocess.Popen(
         terminal_command(prog, cwd, cmd), cwd=cwd, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
+    reap(proc)

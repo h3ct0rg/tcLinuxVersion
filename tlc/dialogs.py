@@ -231,6 +231,8 @@ class CompressDialog(QDialog):
 SHORTCUTS_HELP = """\
 Tab            Cambiar de panel
 Enter          Abrir carpeta / archivo (xdg-open)
+Teclear texto  En un panel va a la línea de comandos (salvo Espacio y + - *)
+Enter / Esc    Con texto en la línea de comandos: ejecutarla / limpiarla
 Backspace      Subir un nivel
 Alt+← / Alt+→  Historial atrás / adelante
 Insert/Espacio Marcar/desmarcar y bajar (Espacio en carpeta: calcula su tamaño)

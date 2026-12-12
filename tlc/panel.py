@@ -285,6 +285,12 @@ class FileView(QTreeView):
     markToggled = pyqtSignal()
     sizeRequested = pyqtSignal(int)  # fila: calcular tamaño de carpeta (Espacio)
     focused = pyqtSignal()
+    nameToCmdline = pyqtSignal()  # Ctrl+Enter: insertar el nombre actual en la línea de comandos
+    typeToCmdline = pyqtSignal(str)  # texto tecleado en el panel: va a la línea de comandos
+    cmdlineRunRequested = pyqtSignal()    # Enter con la línea de comandos no vacía
+    cmdlineClearRequested = pyqtSignal()  # Esc con la línea de comandos no vacía
+    # teclas imprimibles que conservan su función en el panel (marcar / por patrón / invertir)
+    PANEL_CHARS = frozenset(" +-*")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -309,6 +315,9 @@ class FileView(QTreeView):
         self.drag_mime = None   # callable(fila) -> QMimeData | None
         self.drop_plan = None   # callable(mime, pos, mods) -> (paths, destino, mover) | None
         self.drop_handler = None  # callable(mime, pos, mods) -> Qt.DropAction | None
+        self.cmdline_pending = None  # callable() -> bool: la línea de comandos tiene texto
+        # método de entrada activo: teclas muertas (´ + a = á) e IME llegan como commitString
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
 
     def event(self, ev):
         if ev.type() == QEvent.Type.KeyPress and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
@@ -330,6 +339,19 @@ class FileView(QTreeView):
     def keyPressEvent(self, ev: QKeyEvent):
         key, mods = ev.key(), ev.modifiers()
         model: FileModel = self.model()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and mods & Qt.KeyboardModifier.ControlModifier:
+            self.nameToCmdline.emit()
+            return
+        cmd_mods = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
+        if not mods & cmd_mods:
+            text = ev.text()
+            if self._typed(text):
+                self.typeToCmdline.emit(text)  # sustituye a keyboardSearch (búsqueda tecleando)
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape) and self.cmdline_pending \
+                    and self.cmdline_pending():
+                (self.cmdlineClearRequested if key == Qt.Key.Key_Escape else self.cmdlineRunRequested).emit()
+                return
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods & Qt.KeyboardModifier.AltModifier:
             self.activateRequested.emit()
             return
@@ -352,6 +374,28 @@ class FileView(QTreeView):
             self.setCurrentIndex(model.index(r, 0))
             return
         super().keyPressEvent(ev)
+
+    @classmethod
+    def _typed(cls, text: str) -> bool:
+        """Texto que va a la línea de comandos (no las teclas propias del panel)."""
+        return bool(text) and text.isprintable() and not set(text) & cls.PANEL_CHARS
+
+    def currentChanged(self, current, previous):
+        super().currentChanged(current, previous)
+        # QAbstractItemView lo desactiva si el elemento actual no es editable
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+
+    def inputMethodQuery(self, query):
+        if query == Qt.InputMethodQuery.ImEnabled:
+            return True  # QAbstractItemView no lo declara aunque tenga WA_InputMethodEnabled
+        return super().inputMethodQuery(query)
+
+    def inputMethodEvent(self, ev):
+        # sin super(): QAbstractItemView haría keyboardSearch(commitString). El preedit (tecla
+        # muerta pendiente) se acepta sin efecto en el panel.
+        if self._typed(ev.commitString()):
+            self.typeToCmdline.emit(ev.commitString())
+        ev.accept()
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:

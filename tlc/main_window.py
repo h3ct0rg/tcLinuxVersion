@@ -4,17 +4,62 @@ from __future__ import annotations
 import os
 from functools import partial
 
-from PyQt6.QtCore import QByteArray, QSettings, Qt
+import shlex
+
+from PyQt6.QtCore import QByteArray, QEvent, QSettings, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QApplication, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
-from tlc import APP_NAME, __version__, dialogs, fileops, terminal, utils
+from tlc import APP_NAME, __version__, cmdline, dialogs, fileops, terminal, utils
 from tlc.panel import GNOME_MIME, Panel, local_paths, uri_mime
 from tlc.viewer import ViewerDialog
 from tlc.workers import OperationRunner
+
+
+class CmdLineEdit(QLineEdit):
+    """Línea de comandos: ↑/↓ historial, Esc vuelve al panel; las teclas de edición no disparan
+    los atajos globales de la ventana (Supr, Backspace, + - *, letras…) y Tab no cambia el foco."""
+    escapePressed = pyqtSignal()
+
+    _EDIT_KEYS = (Qt.Key.Key_Delete, Qt.Key.Key_Backspace, Qt.Key.Key_Home, Qt.Key.Key_End,
+                  Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
+
+    def __init__(self, history: cmdline.History, parent=None):
+        super().__init__(parent)
+        self.history = history
+        self.blocked: set[QKeySequence] = set()  # atajos de la ventana que no se disparan desde aquí
+
+    def event(self, ev):
+        t = ev.type()
+        if t == QEvent.Type.ShortcutOverride:
+            if QKeySequence(ev.keyCombination()) in self.blocked:
+                ev.accept()
+                return True
+            mods = ev.modifiers() & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.KeypadModifier)
+            if mods == Qt.KeyboardModifier.NoModifier and (ev.key() in self._EDIT_KEYS or ev.text().isprintable()
+                                                            and ev.text()):
+                ev.accept()
+                return True
+        if t == QEvent.Type.KeyPress and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            return True  # sin cambio de panel ni de foco
+        return super().event(ev)
+
+    def keyPressEvent(self, ev):
+        key = ev.key()
+        if key == Qt.Key.Key_Escape:
+            self.clear()
+            self.history.reset()
+            self.escapePressed.emit()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not ev.modifiers():
+            t = self.history.prev(self.text()) if key == Qt.Key.Key_Up else self.history.next()
+            if t is not None:
+                self.setText(t)
+            return
+        super().keyPressEvent(ev)
 
 
 class MainWindow(QMainWindow):
@@ -36,6 +81,11 @@ class MainWindow(QMainWindow):
         self.left = Panel(start("left/path", left), show_hidden)
         self.right = Panel(start("right/path", right), show_hidden)
         self.panels = (self.left, self.right)
+        try:
+            hist = s.value("cmdline/history", [])
+        except Exception:  # noqa: BLE001 — valor corrupto en el .conf
+            hist = []
+        self.cmd_history = cmdline.History(hist)
         for side, p in (("left", self.left), ("right", self.right)):
             cols = s.value(f"{side}/hidden_columns", [], type=list) or []
             p.set_hidden_columns([int(c) for c in cols])
@@ -48,6 +98,12 @@ class MainWindow(QMainWindow):
             p.messageRequested.connect(lambda m: self.statusBar().showMessage(m, 5000))
             # en cola: el diálogo de confirmación no se abre dentro del bucle del arrastre
             p.dropRequested.connect(self.drop_transfer, Qt.ConnectionType.QueuedConnection)
+            p.pathChanged.connect(lambda _path, p=p: p is getattr(self, "active", None) and self._update_cmd_label())
+            p.view.nameToCmdline.connect(partial(self.insert_name_in_cmdline, p))
+            p.view.typeToCmdline.connect(self.type_in_cmdline)
+            p.view.cmdlineRunRequested.connect(self.run_cmdline)
+            p.view.cmdlineClearRequested.connect(self.clear_cmdline)
+            p.view.cmdline_pending = lambda: bool(self.cmd_edit.text().strip())
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.left)
@@ -59,6 +115,7 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(2)
         lay.addWidget(self.splitter, 1)
+        lay.addLayout(self._build_cmdline())
         lay.addLayout(self._build_footer())
         self.setCentralWidget(central)
         self._build_actions()
@@ -92,6 +149,73 @@ class MainWindow(QMainWindow):
             self.footer_buttons[key] = b
         return row
 
+    def _build_cmdline(self):
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.cmd_label = QLabel()
+        self.cmd_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cmd_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.cmd_edit = CmdLineEdit(self.cmd_history)
+        self.cmd_edit.setPlaceholderText("Comando: terminal, vscode, cd <ruta> o cualquier programa…  (Ctrl+E)")
+        self.cmd_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # fuera de la cadena de Tab
+        self.cmd_edit.setClearButtonEnabled(True)
+        self.cmd_edit.returnPressed.connect(self.run_cmdline)
+        self.cmd_edit.escapePressed.connect(lambda: self.active.view.setFocus())
+        row.addWidget(self.cmd_label)
+        row.addWidget(QLabel("›"))
+        row.addWidget(self.cmd_edit, 1)
+        return row
+
+    def _update_cmd_label(self):
+        if not hasattr(self, "cmd_label"):
+            return
+        path = self.active.path
+        fm = self.cmd_label.fontMetrics()
+        maxw = max(120, self.width() // 3)
+        self.cmd_label.setText(fm.elidedText(path, Qt.TextElideMode.ElideMiddle, maxw))
+        self.cmd_label.setToolTip(path)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if hasattr(self, "active"):
+            self._update_cmd_label()
+
+    def focus_cmdline(self):
+        self.cmd_edit.setFocus()
+
+    def run_cmdline(self):
+        text = self.cmd_edit.text()
+        panel = self.active
+        action = cmdline.parse(text, panel.path)
+        if action.kind == cmdline.NOOP:
+            return
+        err = cmdline.execute(action, panel.path, navigate=panel.navigate)
+        if err is not None:
+            if err:  # "" = el panel ya mostró el error
+                self.error(err)
+            return  # se conserva el texto para corregirlo
+        self.cmd_history.add(text)
+        self.cmd_edit.clear()
+        panel.view.setFocus()
+
+    def type_in_cmdline(self, text: str):
+        """Texto tecleado en un panel: se añade al final de la línea y el foco pasa a ella."""
+        self.cmd_edit.setFocus()
+        self.cmd_edit.end(False)
+        self.cmd_edit.insert(text)
+
+    def clear_cmdline(self):
+        self.cmd_edit.clear()
+        self.cmd_history.reset()
+
+    def insert_name_in_cmdline(self, panel):
+        e = panel.current_entry()
+        if e is None or e.is_parent:
+            return
+        cur = self.cmd_edit.text()
+        sep = "" if not cur or cur.endswith(" ") else " "
+        self.cmd_edit.setText(f"{cur}{sep}{shlex.quote(e.name)} ")
+
     def _act(self, text, slot, shortcut=None, checkable=False):
         a = QAction(text, self)
         if shortcut:
@@ -122,6 +246,7 @@ class MainWindow(QMainWindow):
         self.a_compress = A("Comprimir…", self.compress, "Alt+F5")
         self.a_extract = A("Extraer…", self.extract, "Alt+F9")
         self.a_terminal = A("Abrir terminal aquí", self.open_terminal, "F9")
+        self.a_cmdline = A("Línea de comandos", self.focus_cmdline, "Ctrl+E")
         self.a_quit = A("Salir", self.close, "Alt+F4")
         self.a_refresh = A("Refrescar", self.refresh_all, "Ctrl+R")
         self.a_dirsizes = A("Calcular tamaño de carpetas", lambda: self.active.compute_all_sizes(),
@@ -144,8 +269,12 @@ class MainWindow(QMainWindow):
         self.a_edit_path = A("Editar ruta", self._focus_path, "Ctrl+L")
         self.a_drive_l = A("Unidad panel izquierdo", partial(self._drive_popup, 0), "Alt+F1")
         self.a_drive_r = A("Unidad panel derecho", partial(self._drive_popup, 1), "Alt+F2")
-        self.a_help = A("Atajos de teclado", lambda: dialogs.show_text(self, "Atajos", dialogs.SHORTCUTS_HELP), "F1")
+        self.a_help = A("Atajos de teclado", lambda: dialogs.show_text(self, "Atajos", dialogs.SHORTCUTS_HELP + cmdline.HELP), "F1")
         self.a_about = A("Acerca de", self.about)
+        # con el foco en la línea de comandos no se borra ni se tocan marcas (F3–F7 siguen activos)
+        for a in (self.a_delete, self.a_delperm, self.a_mark_all, self.a_unmark_all, self.a_mark_pat,
+                  self.a_unmark_pat, self.a_invert):
+            self.cmd_edit.blocked.update(a.shortcuts())
 
     def _build_menus(self):
         mb = self.menuBar()
@@ -159,7 +288,7 @@ class MainWindow(QMainWindow):
                   self.a_clip_copy, self.a_clip_cut, self.a_paste, self.a_copy_path):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Comandos")
-        for a in (self.a_terminal, self.a_refresh, self.a_dirsizes, self.a_swap, self.a_same, self.a_edit_path,
+        for a in (self.a_terminal, self.a_cmdline, self.a_refresh, self.a_dirsizes, self.a_swap, self.a_same, self.a_edit_path,
                   self.a_drive_l, self.a_drive_r):
             m.addAction(a)
         m = mb.addMenu("&Ver")
@@ -173,6 +302,7 @@ class MainWindow(QMainWindow):
         self.active = panel
         for p in self.panels:
             p.set_active(p is panel)
+        self._update_cmd_label()
 
     @property
     def other(self) -> Panel:
@@ -526,6 +656,7 @@ class MainWindow(QMainWindow):
         s.setValue("geometry", self.saveGeometry())
         s.setValue("show_hidden", self.a_hidden.isChecked())
         s.setValue("active", "right" if self.active is self.right else "left")
+        s.setValue("cmdline/history", list(self.cmd_history.items))
         for side, p in (("left", self.left), ("right", self.right)):
             s.setValue(f"{side}/path", p.path)
             s.setValue(f"{side}/hidden_columns", [str(c) for c in p.hidden_columns()])
